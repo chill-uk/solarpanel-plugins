@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const logs = [], writes = [], requests = [];
-let response = "", failRead = false;
+let response = "", failRead = false, failOnce = "";
 const files = { "file:///mnt/data/tsc/appData/ecoflow_stream_preview_counter.json": JSON.stringify({version: 1, phase: "new"}) };
 function XHR() {}
 XHR.DONE = 4;
@@ -20,7 +20,9 @@ XHR.prototype.send = function(value) {
             const payload = {
                 ac41: "000500010005", "9e4b": "447a0000", a511: "4071fbe7", ac45: "00011170"
             }[register];
-            response = failRead ? "" : frame.slice(0, 4) + "0000" +
+            const drop = failRead || failOnce === register;
+            if (failOnce === register) failOnce = "";
+            response = drop ? "" : frame.slice(0, 4) + "0000" +
                 (3 + payload.length / 2).toString(16).padStart(4, "0") +
                 frame.slice(12, 14) + "03" +
                 (payload.length / 2).toString(16).padStart(2, "0") + payload;
@@ -74,11 +76,25 @@ assert.equal(ctx.ecoflowBusy, false);
 failRead = true;
 ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
 assert.equal(preview().result, "error");
-assert.equal(requests.length, 5);
+assert.equal(requests.length, 7);
+assert.equal(preview().readRetries, 2);
+assert.match(preview().error, /44097/);
 assert.equal(ctx.ecoflowBusy, false);
 ctx.getSolarData("", "", "", "", "bad host", 0);
 assert.equal(preview().result, "error");
-assert.equal(requests.length, 5);
+assert.equal(requests.length, 7);
+assert.equal(preview().readRetries, 0);
+failRead = false;
+failOnce = "ac45";
+const beforeRetry = requests.length;
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().result, "ok");
+assert.equal(preview().readRetries, 1);
+assert.equal(requests.length, beforeRetry + 5);
+assert.equal(requests[requests.length-2].slice(16, 20), "ac45");
+assert.equal(requests[requests.length-1].slice(16, 20), "ac45");
+assert.notEqual(requests[requests.length-2].slice(0, 4), requests[requests.length-1].slice(0, 4));
+assert.equal(ctx.ecoflowDecode("00040000000701030455c91002", 4, 1, 2).reduce((a,b)=>a*65536+b,0),1439240194);
 console.log("EcoFlow preview tests passed");
 
 const initial = {version: 1, phase: "new"};
