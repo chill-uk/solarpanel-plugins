@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const logs = [], writes = [], requests = [];
 let response = "", failRead = false;
+const files = { "file:///mnt/data/tsc/appData/ecoflow_stream_preview_counter.json": JSON.stringify({version: 1, phase: "new"}) };
 function XHR() {}
 XHR.DONE = 4;
 XHR.prototype.open = function(method, url) { this.method = method; this.url = url; };
@@ -11,12 +12,13 @@ XHR.prototype.send = function(value) {
     this.status = 200;
     if (this.method === "PUT") {
         writes.push([this.url, value]);
+        files[this.url] = value;
         if (this.url.endsWith("/modbus.txt")) {
             const frame = value.split(";")[2];
             requests.push(frame);
             const register = frame.slice(16, 20);
             const payload = {
-                ac41: "000500010005", "9e4b": "447a0000", a511: "4071fbe7"
+                ac41: "000500010005", "9e4b": "447a0000", a511: "4071fbe7", ac45: "00011170"
             }[register];
             response = failRead ? "" : frame.slice(0, 4) + "0000" +
                 (3 + payload.length / 2).toString(16).padStart(4, "0") +
@@ -24,7 +26,7 @@ XHR.prototype.send = function(value) {
                 (payload.length / 2).toString(16).padStart(2, "0") + payload;
         }
     } else {
-        this.responseText = response;
+        this.responseText = this.url.endsWith("/modbus_output.txt") ? response : (files[this.url] || "");
     }
     this.readyState = XHR.DONE;
     this.onreadystatechange();
@@ -64,14 +66,60 @@ assert.equal(preview().pvPowerW, 1000);
 assert.equal(preview().rawSolarWh, 3781);
 assert.equal(preview().deviceCount, 5);
 assert.equal(preview().complete, true);
-assert.equal(requests.length, 3);
+assert.equal(requests.length, 4);
+assert.equal(preview().groupId, 70000);
+assert.equal(preview().counterStatus, "baseline");
+assert.equal(preview().adjustedSolarWh, 0);
 assert.equal(ctx.ecoflowBusy, false);
 failRead = true;
 ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
 assert.equal(preview().result, "error");
-assert.equal(requests.length, 4);
+assert.equal(requests.length, 5);
 assert.equal(ctx.ecoflowBusy, false);
 ctx.getSolarData("", "", "", "", "bad host", 0);
 assert.equal(preview().result, "error");
-assert.equal(requests.length, 4);
+assert.equal(requests.length, 5);
 console.log("EcoFlow preview tests passed");
+
+const initial = {version: 1, phase: "new"};
+let step = (state, raw, time, complete = true, group = 70000, devices = 5) => ctx.ecoflowAdvance(state, group, raw, complete, time, devices);
+assert.equal(step(initial, 3781, 0, false).status, "incomplete-topology");
+let state = step(initial, 3781, 0).state;
+assert.equal(state.totalWh, 0);
+state = step(state, 5781, 3600000).state;
+assert.equal(state.totalWh, 2000);
+assert.equal(step(state, 5900, 3600001).status, "implausible-increase");
+assert.equal(step(state, 5800, 3599999).status, "clock-regressed");
+assert.throws(() => step(state, 6000, 3900000, true, 70001));
+assert.throws(() => step(state, 6000, 3900000, true, 70000, 4));
+assert.throws(() => step({}, 6000, 3900000));
+assert.equal(step(state, 5700, 3900000).status, "counter-decrease-needs-review");
+let pending = step(state, 0, 3900000).state;
+assert.equal(pending.totalWh, 2000);
+assert.equal(step(pending, 0, 3950000, false).state.pending, null);
+assert.equal(step(pending, 5800, 4200000).state.totalWh, 2019);
+pending = step(pending, 0, 4200000).state;
+assert.equal(pending.totalWh, 2000);
+pending = step(pending, 0, 4500000).state;
+assert.equal(pending.totalWh, 2000);
+assert.equal(pending.pending.samples, 3);
+state = step(pending, 100, 4800000).state;
+assert.equal(state.totalWh, 2100);
+assert.equal(state.resetCount, 1);
+state = step(JSON.parse(JSON.stringify(state)), 1500, 8400000).state;
+assert.equal(state.totalWh, 3500);
+assert.equal(state.resetCount, 1);
+assert.equal(step(state, 1500, 8500000).status, "unchanged");
+console.log("Persistent counter tests passed");
+
+failRead = false;
+const stateFile = "file:///mnt/data/tsc/appData/ecoflow_stream_preview_counter.json";
+delete files[stateFile];
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().counterStatus, "error");
+assert.equal(files[stateFile], undefined);
+files[stateFile] = '{"version":1,"phase":"tracking"';
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().counterStatus, "error");
+assert.equal(files[stateFile], '{"version":1,"phase":"tracking"');
+console.log("Missing and corrupt state fail closed");
