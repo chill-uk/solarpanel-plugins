@@ -1,4 +1,4 @@
-/////////             <version>0.2.0</version>
+/////////             <version>0.2.1</version>
 /////////                        ECOFLOW                          /////////////
 /////////  EcoFlow STREAM system solar telemetry via local Modbus TCP
 /////////  DEVELOPMENT PREVIEW: no parseReturnData calls or solar history writes.
@@ -155,6 +155,7 @@ function ecoflowUpdateCounter(result) {
 }
 
 var ecoflowBusy = false
+var ecoflowReadRetries = 0
 var ecoflowTransaction = Math.floor(Math.random() * 65536)
 
 function ecoflowHex(value, width) {
@@ -252,22 +253,39 @@ function ecoflowWait(endpoint, transaction, count, retries, callback) {
 }
 
 function ecoflowRead(endpoint, register, count, callback) {
-    ecoflowTransaction = (ecoflowTransaction + 1) % 65536
-    var transaction = ecoflowTransaction
-    var frame = ecoflowRequest(transaction, endpoint.unit, register, count)
-    ecoflowPut("/tmp/modbus.txt", endpoint.ip + ";" + endpoint.port + ";" + frame, function(err) {
-        if (err) { callback(err); return }
-        ecoflowPut("/tmp/tsc.command", "external-solarPanel", function(err2) {
-            if (err2) { callback(err2); return }
-            ecoflowWait(endpoint, transaction, count, 2, callback)
+    var registerLabel = "FC03 register " + register + " (0x" + ecoflowHex(register, 4) + ")"
+    function attempt(remaining) {
+        ecoflowTransaction = (ecoflowTransaction + 1) % 65536
+        var transaction = ecoflowTransaction
+        var frame = ecoflowRequest(transaction, endpoint.unit, register, count)
+        function finish(err, values) {
+            if (err && remaining > 0) {
+                ecoflowReadRetries++
+                console.log("EcoFlow STREAM: retrying " + registerLabel + ": " + err)
+                attempt(remaining - 1)
+            } else if (err) {
+                callback(registerLabel + ": " + err)
+            } else {
+                callback(null, values)
+            }
+        }
+        ecoflowPut("/tmp/modbus.txt", endpoint.ip + ";" + endpoint.port + ";" + frame, function(err) {
+            if (err) { callback(registerLabel + ": " + err); return }
+            ecoflowPut("/tmp/tsc.command", "external-solarPanel", function(err2) {
+                if (err2) { callback(registerLabel + ": " + err2); return }
+                // Wait for this transaction's response file before resending.
+                ecoflowWait(endpoint, transaction, count, 2, finish)
+            })
         })
-    })
+    }
+    attempt(2)
 }
 
 function ecoflowReport(result) {
     ecoflowBusy = false
     result.timestamp = new Date().toISOString()
     result.preview = true
+    result.readRetries = ecoflowReadRetries
     var json = JSON.stringify(result)
     console.log("EcoFlow STREAM preview: " + json)
     ecoflowPut("/tmp/ecoflow_solar_preview.json", json, function(err) {
@@ -280,6 +298,7 @@ function ecoflowReport(result) {
 function getSolarData(passWord, userName, apiKey, siteid, urlString, totalValue) {
     if (ecoflowBusy) return
     ecoflowBusy = true
+    ecoflowReadRetries = 0
     function fail(err) { ecoflowReport({result: "error", error: String(err)}) }
     var endpoint
     try { endpoint = ecoflowEndpoint(urlString, siteid) }
