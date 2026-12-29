@@ -1,4 +1,4 @@
-/////////             <version>0.1.0</version>
+/////////             <version>0.2.0</version>
 /////////                        ECOFLOW                          /////////////
 /////////  EcoFlow STREAM system solar telemetry via local Modbus TCP
 /////////  DEVELOPMENT PREVIEW: no parseReturnData calls or solar history writes.
@@ -7,6 +7,152 @@
 /////////  Uses Solar Panel >=1.4.18 external-solarPanel transport and nc.
 /////////  Register reference: ecoflow-oasis-official/ha-ecoflow-official.
 /////////  Wire addresses are zero-based, FC03, float32 high word first.
+
+
+//// Persistent shadow counter. Explicitly provisioned once by the operator.
+//// Missing/corrupt state never silently initializes or publishes a new total.
+var ecoflowCounterPath = "/mnt/data/tsc/appData/ecoflow_stream_preview_counter.json"
+
+function ecoflowUInt(n) {
+    return typeof n === "number" && isFinite(n) && Math.floor(n) === n &&
+        n >= 0 && n <= 9007199254740991
+}
+
+function ecoflowValidateState(state) {
+    if (!state || state.version !== 1) throw new Error("Missing or unsupported counter state")
+    if (state.phase === "new") return
+    if (state.phase !== "tracking" || !ecoflowUInt(state.groupId) || state.groupId === 0 ||
+        state.groupId > 4294967295 || !ecoflowUInt(state.rawWh) ||
+        !ecoflowUInt(state.totalWh) || !ecoflowUInt(state.resetCount) ||
+        !ecoflowUInt(state.deviceCount) || state.deviceCount < 1 ||
+        !ecoflowUInt(state.updatedMs)) throw new Error("Invalid counter state")
+    if (state.pending !== null) {
+        var p = state.pending
+        if (!p || !ecoflowUInt(p.firstWh) || !ecoflowUInt(p.lastWh) ||
+            !ecoflowUInt(p.samples) || p.samples < 1 || p.samples > 3 ||
+            !ecoflowUInt(p.lastMs) ||
+            p.firstWh > p.lastWh || p.lastWh >= state.rawWh)
+            throw new Error("Invalid pending counter reset")
+    }
+}
+
+// Pure transition: measurements are rounded to whole Wh before this function.
+// An incomplete system or a different group must never advance the counter.
+// A reset candidate must start from zero (within 10 Wh), remain below the old
+// watermark for >=3 complete samples and demonstrate positive generation.
+// A drop that doesn't satisfy that evidence is held for manual investigation.
+function ecoflowAdvance(state, groupId, rawWh, complete, nowMs, deviceCount) {
+    ecoflowValidateState(state)
+    if (!ecoflowUInt(groupId) || groupId === 0 || groupId > 4294967295 ||
+        !ecoflowUInt(rawWh) || !ecoflowUInt(nowMs) || !ecoflowUInt(deviceCount) || deviceCount < 1) throw new Error("Invalid counter sample")
+    if (state.phase === "tracking" && state.groupId !== groupId)
+        throw new Error("STREAM group changed; counter held")
+    if (state.phase === "tracking" && state.deviceCount !== deviceCount)
+        throw new Error("STREAM member count changed; counter held")
+    if (!complete) {
+        if (state.phase === "tracking" && state.pending !== null) {
+            var held = JSON.parse(JSON.stringify(state))
+            held.pending = null
+            return {state: held, status: "incomplete-topology"}
+        }
+        return {state: state, status: "incomplete-topology"}
+    }
+    if (state.phase === "new") {
+        return {state: {version: 1, phase: "tracking", groupId: groupId, deviceCount: deviceCount, rawWh: rawWh,
+            totalWh: 0, resetCount: 0, updatedMs: nowMs, pending: null}, status: "baseline"}
+    }
+    if (nowMs < state.updatedMs) return {state: state, status: "clock-regressed"}
+    var next = JSON.parse(JSON.stringify(state))
+    if (rawWh >= state.rawWh) {
+        var delta = rawWh - state.rawWh
+        if (delta === 0 && state.pending === null) return {state: state, status: "unchanged"}
+        // Generous sanity ceiling, not a model-specific rating. Reject implausible
+        // upward jumps instead of adding them to the accumulated total.
+        var maxDelta = 100000 * (nowMs - state.updatedMs) / 3600000 + 100
+        if (delta > maxDelta) return {state: state, status: "implausible-increase"}
+        next.totalWh += delta
+        next.rawWh = rawWh
+        next.pending = null
+        next.updatedMs = nowMs
+        ecoflowValidateState(next)
+        return {state: next, status: delta > 0 ? "advanced" : "recovered"}
+    }
+    // A one-off lower reading is never accepted as a reset.
+    if (!next.pending || rawWh < next.pending.lastWh || nowMs - next.pending.lastMs > 900000) {
+        if (rawWh > 10 || state.rawWh < 100) {
+            next.pending = null
+            return {state: next, status: "counter-decrease-needs-review"}
+        }
+        next.pending = {firstWh: rawWh, lastWh: rawWh, lastMs: nowMs, samples: 1}
+        return {state: next, status: "reset-pending"}
+    }
+    if (nowMs <= next.pending.lastMs) return {state: state, status: "reset-pending"}
+    if (rawWh - next.pending.lastWh > 100000 * (nowMs - next.pending.lastMs) / 3600000 + 100) {
+        next.pending = null
+        return {state: next, status: "implausible-reset-increase"}
+    }
+    next.pending.lastMs = nowMs
+    next.pending.lastWh = rawWh
+    next.pending.samples = Math.min(3, next.pending.samples + 1)
+    if (next.pending.samples >= 3 && rawWh > next.pending.firstWh) {
+        // Count only generation actually observed since the first reset sample.
+        next.totalWh += rawWh - next.pending.firstWh
+        next.rawWh = rawWh
+        next.resetCount++
+        next.pending = null
+        next.updatedMs = nowMs
+        ecoflowValidateState(next)
+        return {state: next, status: "reset-confirmed"}
+    }
+    return {state: next, status: "reset-pending"}
+}
+
+function ecoflowGet(path, callback) {
+    var xhr = new XMLHttpRequest()
+    xhr.open("GET", "file://" + path)
+    xhr.onreadystatechange = function() {
+        if (xhr.readyState !== XMLHttpRequest.DONE) return
+        if (xhr.status !== 0 && (xhr.status < 200 || xhr.status >= 300))
+            callback("File read failed: " + xhr.status)
+        else callback(null, xhr.responseText)
+    }
+    xhr.send()
+}
+
+function ecoflowUpdateCounter(result) {
+    ecoflowGet(ecoflowCounterPath, function(err, text) {
+        function counterError(message) {
+            result.counterStatus = "error"
+            result.counterError = String(message)
+            ecoflowReport(result)
+        }
+        if (err) { counterError(err); return }
+        var state, transition
+        try {
+            state = JSON.parse(text)
+            transition = ecoflowAdvance(state, result.groupId, result.rawSolarWh,
+                result.complete, new Date().getTime(), result.deviceCount)
+        } catch (e) { counterError(e); return }
+        var encoded = JSON.stringify(transition.state)
+        function finish() {
+            result.counterStatus = transition.status
+            result.adjustedSolarWh = transition.state.phase === "tracking" ? transition.state.totalWh : null
+            result.resetCount = transition.state.phase === "tracking" ? transition.state.resetCount : 0
+            ecoflowReport(result)
+        }
+        if (encoded === JSON.stringify(state)) { finish(); return }
+        ecoflowPut(ecoflowCounterPath, encoded, function(writeErr) {
+            if (writeErr) { counterError(writeErr); return }
+            ecoflowGet(ecoflowCounterPath, function(readErr, actual) {
+                if (readErr || actual !== encoded) {
+                    counterError(readErr || "Counter state read-back mismatch")
+                    return
+                }
+                finish()
+            })
+        })
+    })
+}
 
 var ecoflowBusy = false
 var ecoflowTransaction = Math.floor(Math.random() * 65536)
@@ -155,11 +301,14 @@ function getSolarData(passWord, userName, apiKey, siteid, urlString, totalValue)
                     watts = ecoflowPositive(power)
                     kwh = ecoflowPositive(energy)
                 } catch (e) { fail(e); return }
-                ecoflowReport({
-                    result: "ok", host: endpoint.ip, port: endpoint.port, unit: endpoint.unit,
-                    deviceCount: topology[0], onlineCount: topology[2],
-                    complete: topology[0] === topology[2],
-                    pvPowerW: watts, rawSolarKWh: kwh, rawSolarWh: Math.round(kwh * 1000)
+                ecoflowRead(endpoint, 0xAC45, 2, function(err4, group) {
+                    if (err4) { fail(err4); return }
+                    ecoflowUpdateCounter({
+                        result: "ok", host: endpoint.ip, port: endpoint.port, unit: endpoint.unit,
+                        deviceCount: topology[0], onlineCount: topology[2],
+                        complete: topology[0] === topology[2], groupId: group[0] * 65536 + group[1],
+                        pvPowerW: watts, rawSolarKWh: kwh, rawSolarWh: Math.round(kwh * 1000)
+                    })
                 })
             })
         })
