@@ -30,9 +30,16 @@ https://github.com/ecoflow-oasis-official/ha-ecoflow-official
 High word first; no additional address subtraction. Query the system master
 once, not each battery. The topology and lifetime solar register were verified
 on a STREAM AC 5000 acting as master with five linked online devices. The complete 0.1.0 polling sequence was verified on rooted Toon 1. The
-system solar power was read at night; positive daylight validation, group-ID
-read and other master models are pending. A linked Ultra X or Ultra is not a second
+system solar power was read at night; positive daylight validation and other master models are pending. The group-ID
+register was additionally verified directly on the AC 5000. A linked Ultra X or Ultra is not a second
 inverter. Independent systems are not supported in this preview.
+
+## Communication retries (0.2.1)
+
+Each FC03 request allows up to two additional sends after a failed response,
+with a fresh transaction ID each time. The existing output file is checked
+for each transaction before resending. Requests remain sequential; the
+preview reports readRetries and the failing register if all attempts fail.
 
 ## Preview counter (0.2.0)
 
