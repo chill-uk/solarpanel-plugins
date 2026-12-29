@@ -1,0 +1,167 @@
+/////////             <version>0.1.0</version>
+/////////                        ECOFLOW                          /////////////
+/////////  EcoFlow STREAM system solar telemetry via local Modbus TCP
+/////////  DEVELOPMENT PREVIEW: no parseReturnData calls or solar history writes.
+/////////  URL = IPv4 address of the system master, optionally :port (default 502).
+/////////  SiteID = Modbus unit ID (default 1). Configure only one inverter.
+/////////  Uses Solar Panel >=1.4.18 external-solarPanel transport and nc.
+/////////  Register reference: ecoflow-oasis-official/ha-ecoflow-official.
+/////////  Wire addresses are zero-based, FC03, float32 high word first.
+
+var ecoflowBusy = false
+var ecoflowTransaction = Math.floor(Math.random() * 65536)
+
+function ecoflowHex(value, width) {
+    var hex = value.toString(16)
+    while (hex.length < width) hex = "0" + hex
+    return hex
+}
+
+function ecoflowEndpoint(url, siteid) {
+    var match = /^([0-9]{1,3}(?:\.[0-9]{1,3}){3})(?::([0-9]{1,5}))?$/.exec(String(url).trim())
+    if (!match) throw new Error("URL must be the master IPv4 address, optionally :port")
+    var octets = match[1].split(".")
+    for (var i = 0; i < octets.length; i++) {
+        if (Number(octets[i]) > 255) throw new Error("Invalid IPv4 address")
+        octets[i] = String(Number(octets[i]))
+    }
+    var port = match[2] ? Number(match[2]) : 502
+    var unitText = siteid === undefined || siteid === null ? "" : String(siteid).trim()
+    if (unitText && !/^[0-9]{1,3}$/.test(unitText)) throw new Error("Invalid Modbus unit ID")
+    var unit = unitText ? Number(unitText) : 1
+    if (port < 1 || port > 65535 || unit < 1 || unit > 247) throw new Error("Port or unit ID out of range")
+    return {ip: octets.join("."), port: port, unit: unit}
+}
+
+function ecoflowRequest(transaction, unit, register, count) {
+    return ecoflowHex(transaction, 4) + "00000006" + ecoflowHex(unit, 2) +
+        "03" + ecoflowHex(register, 4) + ecoflowHex(count, 4)
+}
+
+// Reject malformed, truncated, stale, exception and concatenated responses.
+function ecoflowDecode(text, transaction, unit, count) {
+    var hex = String(text).replace(/\s/g, "").toLowerCase()
+    if (!/^[0-9a-f]+$/.test(hex) || hex.length % 2 !== 0 || hex.length < 18)
+        throw new Error("Missing or malformed response")
+    if (hex.substr(0, 4) !== ecoflowHex(transaction, 4)) throw new Error("Stale transaction")
+    if (hex.substr(4, 4) !== "0000" || parseInt(hex.substr(8, 4), 16) !== hex.length / 2 - 6)
+        throw new Error("Invalid MBAP header")
+    if (parseInt(hex.substr(12, 2), 16) !== unit) throw new Error("Unexpected unit ID")
+    if (hex.substr(14, 2) === "83") throw new Error("Modbus exception " + hex.substr(16, 2))
+    if (hex.substr(14, 2) !== "03" || parseInt(hex.substr(16, 2), 16) !== count * 2 ||
+        hex.length !== (9 + count * 2) * 2) throw new Error("Unexpected FC03 response length")
+    var registers = []
+    for (var i = 0; i < count; i++) registers.push(parseInt(hex.substr(18 + i * 4, 4), 16))
+    return registers
+}
+
+// IEEE-754 binary32 without typed arrays, for older Qt JavaScript engines.
+function ecoflowFloat(words) {
+    var bits = words[0] * 65536 + words[1]
+    var sign = bits >= 2147483648 ? -1 : 1
+    var exponent = Math.floor(bits / 8388608) % 256
+    var fraction = bits % 8388608
+    if (exponent === 255) throw new Error("Non-finite float")
+    if (exponent === 0) return sign * fraction * Math.pow(2, -149)
+    return sign * (1 + fraction / 8388608) * Math.pow(2, exponent - 127)
+}
+
+function ecoflowPositive(words) {
+    var value = ecoflowFloat(words)
+    if (!isFinite(value) || value < 0) throw new Error("Invalid negative or non-finite solar value")
+    return value
+}
+
+function ecoflowPut(path, value, callback) {
+    var xhr = new XMLHttpRequest()
+    xhr.open("PUT", "file://" + path)
+    xhr.onreadystatechange = function() {
+        if (xhr.readyState === XMLHttpRequest.DONE) {
+            var ok = xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)
+            callback(ok ? null : "File write failed: " + xhr.status)
+        }
+    }
+    xhr.send(value)
+}
+
+function ecoflowWait(endpoint, transaction, count, retries, callback) {
+    solarEnphaseDelay(retries === 2 ? 8000 : 3000, function() {
+        var xhr = new XMLHttpRequest()
+        xhr.open("GET", "file:///tmp/modbus_output.txt")
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE) return
+            try {
+                if (xhr.status !== 0 && (xhr.status < 200 || xhr.status >= 300))
+                    throw new Error("Output read failed: " + xhr.status)
+                var values = ecoflowDecode(xhr.responseText, transaction, endpoint.unit, count)
+            } catch (e) {
+                if (retries > 0) ecoflowWait(endpoint, transaction, count, retries - 1, callback)
+                else callback(String(e))
+                return
+            }
+            callback(null, values)
+        }
+        xhr.send()
+    })
+}
+
+function ecoflowRead(endpoint, register, count, callback) {
+    ecoflowTransaction = (ecoflowTransaction + 1) % 65536
+    var transaction = ecoflowTransaction
+    var frame = ecoflowRequest(transaction, endpoint.unit, register, count)
+    ecoflowPut("/tmp/modbus.txt", endpoint.ip + ";" + endpoint.port + ";" + frame, function(err) {
+        if (err) { callback(err); return }
+        ecoflowPut("/tmp/tsc.command", "external-solarPanel", function(err2) {
+            if (err2) { callback(err2); return }
+            ecoflowWait(endpoint, transaction, count, 2, callback)
+        })
+    })
+}
+
+function ecoflowReport(result) {
+    ecoflowBusy = false
+    result.timestamp = new Date().toISOString()
+    result.preview = true
+    var json = JSON.stringify(result)
+    console.log("EcoFlow STREAM preview: " + json)
+    ecoflowPut("/tmp/ecoflow_solar_preview.json", json, function(err) {
+        if (err) console.log("EcoFlow STREAM: " + err)
+    })
+    // Intentionally do NOT call parseReturnData (even on failure).
+    // Solar Panel 1.4.18 writes RRD data on both success and error callbacks.
+}
+
+function getSolarData(passWord, userName, apiKey, siteid, urlString, totalValue) {
+    if (ecoflowBusy) return
+    ecoflowBusy = true
+    function fail(err) { ecoflowReport({result: "error", error: String(err)}) }
+    var endpoint
+    try { endpoint = ecoflowEndpoint(urlString, siteid) }
+    catch (e) { fail(e); return }
+
+    // One master represents the entire linked STREAM system. Never sum members.
+    ecoflowRead(endpoint, 0xAC41, 3, function(err, topology) {
+        if (err) { fail(err); return }
+        if (topology[1] !== 1 || topology[0] < 1 || topology[2] > topology[0]) {
+            fail("Endpoint is not a valid STREAM system master")
+            return
+        }
+        ecoflowRead(endpoint, 0x9E4B, 2, function(err2, power) {
+            if (err2) { fail(err2); return }
+            ecoflowRead(endpoint, 0xA511, 2, function(err3, energy) {
+                if (err3) { fail(err3); return }
+                var watts, kwh
+                try {
+                    watts = ecoflowPositive(power)
+                    kwh = ecoflowPositive(energy)
+                } catch (e) { fail(e); return }
+                ecoflowReport({
+                    result: "ok", host: endpoint.ip, port: endpoint.port, unit: endpoint.unit,
+                    deviceCount: topology[0], onlineCount: topology[2],
+                    complete: topology[0] === topology[2],
+                    pvPowerW: watts, rawSolarKWh: kwh, rawSolarWh: Math.round(kwh * 1000)
+                })
+            })
+        })
+    })
+}
