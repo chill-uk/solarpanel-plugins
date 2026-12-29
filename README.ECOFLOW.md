@@ -1,6 +1,6 @@
 # EcoFlow STREAM (development preview)
 
-This branch is a read-only diagnostic for the Solar Panel 1.4.18 application.
+This branch is a read-only Modbus diagnostic with a local shadow counter for the Solar Panel 1.4.18 application.
 It uses the existing SolarEdge Modbus transport via `external-solarPanel`,
 `nc` and `xxd`; no new interpreter or cloud account is required.
 The Toon must have a working nc executable (some Toon 1 BusyBox builds
@@ -10,7 +10,8 @@ provide the symlink but not the applet).
 `parseReturnData`, including on failure, because Solar Panel 1.4.18 writes
 history even on its error callback. Instead it emits JSON to
 `/tmp/ecoflow_solar_preview.json` and the console. No solar RRD data is
-published by this plugin. Use only one configured inverter, no simultaneous
+published by this plugin. Version 0.2.0 persists a separate diagnostic counter
+under the appData directory; it cannot modify grid or solar RRD history. Use only one configured inverter, no simultaneous
 Modbus plugins, and leave the live catalogue unchanged.
 
 ## Register map
@@ -24,20 +25,49 @@ https://github.com/ecoflow-oasis-official/ha-ecoflow-official
 | 44097 (0xAC41) | 3 | System device count, master flag, online count | uint16 each |
 | 40523 (0x9E4B) | 2 | System solar power | float32 W |
 | 42257 (0xA511) | 2 | System cumulative solar energy | float32 kWh |
+| 44101 (0xAC45) | 2 | Firmware system group ID | uint32 |
 
 High word first; no additional address subtraction. Query the system master
 once, not each battery. The topology and lifetime solar register were verified
-on a STREAM AC 5000 acting as master with five linked online devices. The
-system solar power was previously read at night; positive daylight validation
-and other master models are pending. A linked Ultra X or Ultra is not a second
+on a STREAM AC 5000 acting as master with five linked online devices. The complete 0.1.0 polling sequence was verified on rooted Toon 1. The
+system solar power was read at night; positive daylight validation, group-ID
+read and other master models are pending. A linked Ultra X or Ultra is not a second
 inverter. Independent systems are not supported in this preview.
+
+## Preview counter (0.2.0)
+
+Before the first run, explicitly create a state file only if absent:
+
+    STATE=/mnt/data/tsc/appData/ecoflow_stream_preview_counter.json
+    [ -e "$STATE" ] || printf '%s' '{"version":1,"phase":"new"}' > "$STATE"
+
+The first complete, valid sample establishes a zero-Wh adjusted baseline.
+The counter advances by raw Wh differences only; stable samples do not write
+flash. A group or membership count change freezes the counter, as does a
+missing or corrupt state. A decrease is held until a near-zero reset is
+observed across three complete polls with positive generation, and only the
+generation observed since the first reset sample is added. Ambiguous drops
+require investigation. A generous 100 kW sanity ceiling is used to reject
+obviously implausible increases; it is not a device rating. Even sustained
+low readings can theoretically be transient, so reset confirmation needs
+further live and simulated testing before production.
+
+The shadow state is written with QML file I/O and verified by reading back.
+This is not an atomic filesystem transaction; on interrupted or corrupt writes
+it fails closed rather than silently reinitializing. Production should use
+an atomic persistence mechanism or recoverable journal. No automatic history
+writes are implemented. The preview baseline may be reset explicitly at final
+production activation if the user wants a fresh zero at that time.
 
 ## Tests
 
 Run `node tests/ecoflow-preview.test.js` from the repository root.
 Tests cover captured frames, endian decoding, zero and non-finite floats,
 malformed/stale replies, endpoint validation, a mocked complete poll and
-an error poll. The mock also rejects any attempt to call the history callback.
+an error poll. Counter tests cover zero initialization, normal increases,
+partial topology, group/member changes, implausible increases, clock regressions,
+reset confirmation, restart, and missing/corrupt state. The mock rejects any
+attempt to call the history callback.
 
 ## Next steps before enabling history
 
@@ -45,10 +75,9 @@ an error poll. The mock also rejects any attempt to call the history callback.
   Toon 1. Test positive daylight power against the official integration.
 - Establish the previous Toon RRD baseline independently of the app's saved
   total file. Do not inject a lifetime jump into today's history.
-- Persist raw and adjusted energy, scope state to the system identity, and
-  validate a reset or counter discontinuity before advancing the monotonic
-  published total. The AC 5000 has been observed to reset its cumulative energy
-  after firmware updates.
+- Validate the shadow counter and group ID on device. Harden persistence and
+  reset recovery before advancing a published total. The AC 5000 has been
+  observed to reset its cumulative energy after firmware updates.
 - Test restart, incomplete topology, network failures, counter resets and
   state corruption. No history writes for invalid or stale samples.
 - Document install prerequisites and verify additional master models before
