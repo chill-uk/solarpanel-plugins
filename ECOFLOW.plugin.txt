@@ -1,7 +1,7 @@
-/////////             <version>0.2.1</version>
+/////////             <version>0.3.0</version>
 /////////                        ECOFLOW                          /////////////
 /////////  EcoFlow STREAM system solar telemetry via local Modbus TCP
-/////////  DEVELOPMENT PREVIEW: no parseReturnData calls or solar history writes.
+/////////  DEVELOPMENT: publishing disabled unless explicitly enabled by local marker.
 /////////  URL = IPv4 address of the system master, optionally :port (default 502).
 /////////  SiteID = Modbus unit ID (default 1). Configure only one inverter.
 /////////  Uses Solar Panel >=1.4.18 external-solarPanel transport and nc.
@@ -119,38 +119,158 @@ function ecoflowGet(path, callback) {
     xhr.send()
 }
 
-function ecoflowUpdateCounter(result) {
-    ecoflowGet(ecoflowCounterPath, function(err, text) {
+// Two alternating, checksummed records. Never overwrite the newest good slot.
+// Qt file writes themselves are not atomic; the other slot survives a torn write.
+var ecoflowCounterSlotB = "/mnt/data/tsc/appData/ecoflow_stream_preview_counter.b.json"
+var ecoflowPublishPath = "/mnt/data/tsc/appData/ecoflow_stream_publish.enabled"
+
+function ecoflowChecksum(text) {
+    var hash = 2166136261
+    for (var i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i)
+        hash = (hash + (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24)) >>> 0
+    }
+    return ecoflowHex(hash, 8)
+}
+
+function ecoflowDay(date) {
+    return date.getFullYear() + "-" + ecoflowTwoDigits(date.getMonth() + 1) + "-" +
+        ecoflowTwoDigits(date.getDate())
+}
+function ecoflowTwoDigits(n) { return n < 10 ? "0" + n : String(n) }
+
+function ecoflowRecord(text, allowLegacy) {
+    var record = JSON.parse(text)
+    if (allowLegacy && record.version === 1) {
+        ecoflowValidateState(record)
+        return {sequence: 0, state: record, day: null, dayStartWh: null, previousDayWh: null}
+    }
+    if (!record || record.journalVersion !== 1 || !ecoflowUInt(record.sequence) ||
+        record.sequence < 1 || typeof record.payload !== "string" ||
+        record.checksum !== ecoflowChecksum(String(record.sequence) + ":" + record.payload))
+        throw new Error("Invalid journal checksum or header")
+    var data = JSON.parse(record.payload)
+    ecoflowValidateState(data.state)
+    if (typeof data.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(data.day) ||
+        !ecoflowUInt(data.dayStartWh) ||
+        (data.previousDayWh !== null && !ecoflowUInt(data.previousDayWh)) ||
+        (data.state.phase === "tracking" && data.dayStartWh > data.state.totalWh))
+        throw new Error("Invalid journal day baseline")
+    return {sequence: record.sequence, state: data.state, day: data.day,
+        dayStartWh: data.dayStartWh, previousDayWh: data.previousDayWh}
+}
+
+function ecoflowEncodeRecord(record) {
+    var payload = JSON.stringify({state: record.state, day: record.day,
+        dayStartWh: record.dayStartWh, previousDayWh: record.previousDayWh})
+    return JSON.stringify({journalVersion: 1, sequence: record.sequence, payload: payload,
+        checksum: ecoflowChecksum(String(record.sequence) + ":" + payload)})
+}
+
+function ecoflowReadJournal(callback) {
+    ecoflowGet(ecoflowCounterPath, function(errA, textA) {
+        ecoflowGet(ecoflowCounterSlotB, function(errB, textB) {
+            var a = null, b = null
+            try { if (!errA) a = ecoflowRecord(textA, true) } catch (ignoreA) {}
+            try { if (!errB) b = ecoflowRecord(textB, false) } catch (ignoreB) {}
+            if (!a && !b) { callback("No valid counter journal; do not reinitialise automatically"); return }
+            if (a && b && a.sequence === b.sequence) {
+                callback("Ambiguous counter journal sequence"); return
+            }
+            if (a && (!b || a.sequence > b.sequence))
+                callback(null, a, ecoflowCounterSlotB, b === null)
+            else callback(null, b, ecoflowCounterPath, a === null)
+        })
+    })
+}
+
+function ecoflowUpdateCounter(result, appTotal) {
+    ecoflowReadJournal(function(err, record, target, degraded) {
         function counterError(message) {
             result.counterStatus = "error"
             result.counterError = String(message)
             ecoflowReport(result)
         }
         if (err) { counterError(err); return }
-        var state, transition
+        var transition, next, today = ecoflowDay(new Date())
         try {
-            state = JSON.parse(text)
-            transition = ecoflowAdvance(state, result.groupId, result.rawSolarWh,
+            transition = ecoflowAdvance(record.state, result.groupId, result.rawSolarWh,
                 result.complete, new Date().getTime(), result.deviceCount)
+            next = {sequence: record.sequence + 1, state: transition.state, day: record.day,
+                dayStartWh: record.dayStartWh, previousDayWh: record.previousDayWh}
+            var oldTotal = record.state.phase === "tracking" ? record.state.totalWh : 0
+            // Legacy counter has no daily record. Retain the cumulative total and
+            // begin the journal's daily measurement from migration, not a guessed day.
+            if (record.day === null) {
+                next.day = today
+                next.dayStartWh = oldTotal
+                next.previousDayWh = null
+            } else if (today < record.day) {
+                counterError("Local date regressed"); return
+            } else if (today > record.day) {
+                next.day = today
+                var yesterday = new Date()
+                yesterday.setDate(yesterday.getDate() - 1)
+                next.previousDayWh = record.day === ecoflowDay(yesterday) ? oldTotal - record.dayStartWh : null
+                next.dayStartWh = oldTotal
+            }
         } catch (e) { counterError(e); return }
-        var encoded = JSON.stringify(transition.state)
-        function finish() {
+
+        function finish(saved) {
             result.counterStatus = transition.status
-            result.adjustedSolarWh = transition.state.phase === "tracking" ? transition.state.totalWh : null
-            result.resetCount = transition.state.phase === "tracking" ? transition.state.resetCount : 0
-            ecoflowReport(result)
+            result.adjustedSolarWh = saved.state.phase === "tracking" ? saved.state.totalWh : null
+            result.resetCount = saved.state.phase === "tracking" ? saved.state.resetCount : 0
+            result.todayWh = result.adjustedSolarWh === null ? null : saved.state.totalWh - saved.dayStartWh
+            result.journalSequence = saved.sequence
+            result.journalDegraded = degraded
+            ecoflowMaybePublish(result, saved, appTotal)
         }
-        if (encoded === JSON.stringify(state)) { finish(); return }
-        ecoflowPut(ecoflowCounterPath, encoded, function(writeErr) {
+        if (record.day === next.day && JSON.stringify(record.state) === JSON.stringify(next.state)) {
+            finish(record); return
+        }
+        var encoded = ecoflowEncodeRecord(next)
+        ecoflowPut(target, encoded, function(writeErr) {
             if (writeErr) { counterError(writeErr); return }
-            ecoflowGet(ecoflowCounterPath, function(readErr, actual) {
+            ecoflowGet(target, function(readErr, actual) {
                 if (readErr || actual !== encoded) {
-                    counterError(readErr || "Counter state read-back mismatch")
-                    return
+                    counterError(readErr || "Counter journal read-back mismatch"); return
                 }
-                finish()
+                finish(next)
             })
         })
+    })
+}
+
+// No publishing on malformed, incomplete or suspicious readings. The marker is
+// an explicit local opt-in, not provided by the catalogue or installer.
+function ecoflowMaybePublish(result, record, appTotal) {
+    result.publicationStatus = "disabled"
+    ecoflowGet(ecoflowPublishPath, function(err, marker) {
+        if (err || String(marker).trim() !== "YES") { ecoflowReport(result); return }
+        var accepted = ["baseline", "unchanged", "advanced", "recovered", "reset-confirmed"]
+        if (!result.complete || result.journalDegraded || accepted.indexOf(result.counterStatus) < 0 ||
+            result.adjustedSolarWh === null || record.state.pending !== null ||
+            !ecoflowUInt(appTotal) || appTotal > record.state.totalWh ||
+            typeof inverterCount === "undefined" || inverterCount !== 1 ||
+            result.pvPowerW > 100000 || typeof dtime !== "number" ||
+            typeof dateTimeNow === "undefined" || ecoflowDay(new Date(dateTimeNow)) !== record.day) {
+            result.publicationStatus = "held"; ecoflowReport(result); return
+        }
+        // Solar Panel 1.4.18 shifts yesterday's todayValue into its last-five-days
+        // array in the midnight callback (then resets it). Pass the previous day's
+        // journal value in that window instead of the new day's zero.
+        var daily = dtime >= 0 && dtime <= 4 && record.previousDayWh !== null ?
+            record.previousDayWh : result.todayWh
+        try {
+            parseReturnData(Math.round(result.pvPowerW), result.adjustedSolarWh,
+                daily, 0, 0, 0, 0, 200, "succes")
+            result.publicationStatus = "submitted"
+            result.preview = false
+        } catch (e) {
+            result.publicationStatus = "callback-error"
+            result.publicationError = String(e)
+        }
+        ecoflowReport(result)
     })
 }
 
@@ -284,15 +404,14 @@ function ecoflowRead(endpoint, register, count, callback) {
 function ecoflowReport(result) {
     ecoflowBusy = false
     result.timestamp = new Date().toISOString()
-    result.preview = true
+    if (result.preview !== false) result.preview = true
     result.readRetries = ecoflowReadRetries
     var json = JSON.stringify(result)
     console.log("EcoFlow STREAM preview: " + json)
     ecoflowPut("/tmp/ecoflow_solar_preview.json", json, function(err) {
         if (err) console.log("EcoFlow STREAM: " + err)
     })
-    // Intentionally do NOT call parseReturnData (even on failure).
-    // Solar Panel 1.4.18 writes RRD data on both success and error callbacks.
+    // Errors never call parseReturnData: Solar Panel 1.4.18 writes on error too.
 }
 
 function getSolarData(passWord, userName, apiKey, siteid, urlString, totalValue) {
@@ -327,7 +446,7 @@ function getSolarData(passWord, userName, apiKey, siteid, urlString, totalValue)
                         deviceCount: topology[0], onlineCount: topology[2],
                         complete: topology[0] === topology[2], groupId: group[0] * 65536 + group[1],
                         pvPowerW: watts, rawSolarKWh: kwh, rawSolarWh: Math.round(kwh * 1000)
-                    })
+                    }, totalValue)
                 })
             })
         })
