@@ -37,7 +37,7 @@ const ctx = vm.createContext({
     XMLHttpRequest: XHR,
     solarEnphaseDelay: (_, callback) => callback(),
     console: {log: text => logs.push(text)},
-    inverterCount: 1, dtime: 1200, dateTimeNow: new Date(),
+    inverterCount: 1, dtime: "1200", dateTimeNow: new Date(),
     parseReturnData: () => { throw Error("Preview must never publish to Solar Panel"); }
 });
 vm.runInContext(fs.readFileSync("ECOFLOW.plugin.txt", "utf8"), ctx);
@@ -166,12 +166,20 @@ assert.equal(submitted.length, 1);
 assert.deepEqual(submitted[0], [1000,0,0,0,0,0,0,200,"succes"]);
 ctx.getSolarData("", "", "", "", "192.168.1.128", 1);
 assert.equal(preview().publicationStatus, "held");
+assert.equal(preview().publicationHoldReason, "application-total-ahead");
+assert.equal(preview().publicationAppTotalWh, 1);
 assert.equal(submitted.length, 1);
 ctx.inverterCount = 2;
 ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
 assert.equal(preview().publicationStatus, "held");
+assert.equal(preview().publicationHoldReason, "single-inverter-required");
 assert.equal(submitted.length, 1);
 ctx.inverterCount = 1;
+ctx.dtime = "1260";
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().publicationHoldReason, "invalid-application-poll-time");
+assert.equal(submitted.length, 1);
+ctx.dtime = "1200";
 failRead = true;
 ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
 assert.equal(preview().result, "error");
@@ -190,12 +198,12 @@ let roundTrip = ctx.ecoflowRecord(ctx.ecoflowEncodeRecord(ledger), false);
 assert.equal(roundTrip.dayStartWh, 450);
 assert.equal(roundTrip.previousDayWh, 120);
 files[markerFile] = "YES";
-ctx.dtime = 3;
+ctx.dtime = "3";
 let report = {result:"ok", complete:true, counterStatus:"advanced", adjustedSolarWh:500,
     todayWh:50, pvPowerW:25, journalDegraded:false};
 ctx.ecoflowMaybePublish(report, ledger, 499);
 assert.equal(submitted[submitted.length-1][2],120);
-ctx.dtime = 1200;
+ctx.dtime = "1200";
 ctx.ecoflowMaybePublish({...report}, ledger, 500);
 assert.equal(submitted[submitted.length-1][2],50);
 console.log("Daily callback window tests passed");
