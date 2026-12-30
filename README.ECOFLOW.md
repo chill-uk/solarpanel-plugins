@@ -128,3 +128,12 @@ state, opt-in and disabled/error/held callback paths, and simulated midnight
 callback semantics. Live Qt runtime migration and publishing are still pending;
 native hourly/daily history behavior after missed polling windows must be
 verified. Keep the existing energy backup and do not submit upstream yet.
+
+## QML publication compatibility (0.3.1)
+
+Solar Panel 1.4.18 defines dtime as a string despite assigning a numeric
+HHMM in its timer. Normalise and validate that property before invoking the
+callback. Held submissions now report publicationHoldReason, including app
+counter ahead, invalid clock/date, incomplete topology, or degraded journal.
+No database writes have yet been verified on device; the 0.3.0 held status
+prevented its first live test from publishing.
