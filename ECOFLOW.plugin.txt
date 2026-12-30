@@ -1,4 +1,4 @@
-/////////             <version>0.3.0</version>
+/////////             <version>0.3.1</version>
 /////////                        ECOFLOW                          /////////////
 /////////  EcoFlow STREAM system solar telemetry via local Modbus TCP
 /////////  DEVELOPMENT: publishing disabled unless explicitly enabled by local marker.
@@ -248,18 +248,42 @@ function ecoflowMaybePublish(result, record, appTotal) {
     ecoflowGet(ecoflowPublishPath, function(err, marker) {
         if (err || String(marker).trim() !== "YES") { ecoflowReport(result); return }
         var accepted = ["baseline", "unchanged", "advanced", "recovered", "reset-confirmed"]
-        if (!result.complete || result.journalDegraded || accepted.indexOf(result.counterStatus) < 0 ||
-            result.adjustedSolarWh === null || record.state.pending !== null ||
-            !ecoflowUInt(appTotal) || appTotal > record.state.totalWh ||
-            typeof inverterCount === "undefined" || inverterCount !== 1 ||
-            result.pvPowerW > 100000 || typeof dtime !== "number" ||
-            typeof dateTimeNow === "undefined" || ecoflowDay(new Date(dateTimeNow)) !== record.day) {
-            result.publicationStatus = "held"; ecoflowReport(result); return
+        function hold(reason) {
+            result.publicationStatus = "held"
+            result.publicationHoldReason = reason
+            ecoflowReport(result)
+        }
+        if (!result.complete) { hold("incomplete-topology"); return }
+        if (result.journalDegraded) { hold("degraded-journal"); return }
+        if (accepted.indexOf(result.counterStatus) < 0 || result.adjustedSolarWh === null ||
+            record.state.pending !== null) { hold("counter-not-ready"); return }
+        if (!ecoflowUInt(appTotal)) { hold("invalid-application-total"); return }
+        if (appTotal > record.state.totalWh) {
+            result.publicationAppTotalWh = appTotal
+            hold("application-total-ahead"); return
+        }
+        if (typeof inverterCount === "undefined" || Number(inverterCount) !== 1) {
+            hold("single-inverter-required"); return
+        }
+        if (!isFinite(result.pvPowerW) || result.pvPowerW < 0 || result.pvPowerW > 100000) {
+            hold("invalid-solar-power"); return
+        }
+        // Solar Panel 1.4.18 declares dtime as a QML string property, even though
+        // the timer assigns parseInt(...). Explicitly normalise its HHMM value.
+        var timeText = typeof dtime === "undefined" ? "" : String(dtime)
+        var pollTime = Number(timeText)
+        if (!/^\d{1,4}$/.test(timeText) || pollTime > 2359 || pollTime % 100 > 59) {
+            hold("invalid-application-poll-time"); return
+        }
+        if (typeof dateTimeNow === "undefined") { hold("missing-application-date"); return }
+        var pollDate = new Date(dateTimeNow)
+        if (!isFinite(pollDate.getTime()) || ecoflowDay(pollDate) !== record.day) {
+            hold("application-date-mismatch"); return
         }
         // Solar Panel 1.4.18 shifts yesterday's todayValue into its last-five-days
         // array in the midnight callback (then resets it). Pass the previous day's
         // journal value in that window instead of the new day's zero.
-        var daily = dtime >= 0 && dtime <= 4 && record.previousDayWh !== null ?
+        var daily = pollTime >= 0 && pollTime <= 4 && record.previousDayWh !== null ?
             record.previousDayWh : result.todayWh
         try {
             parseReturnData(Math.round(result.pvPowerW), result.adjustedSolarWh,
