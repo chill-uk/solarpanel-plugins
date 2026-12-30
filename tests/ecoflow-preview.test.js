@@ -37,6 +37,7 @@ const ctx = vm.createContext({
     XMLHttpRequest: XHR,
     solarEnphaseDelay: (_, callback) => callback(),
     console: {log: text => logs.push(text)},
+    inverterCount: 1, dtime: 1200, dateTimeNow: new Date(),
     parseReturnData: () => { throw Error("Preview must never publish to Solar Panel"); }
 });
 vm.runInContext(fs.readFileSync("ECOFLOW.plugin.txt", "utf8"), ctx);
@@ -128,14 +129,73 @@ assert.equal(state.resetCount, 1);
 assert.equal(step(state, 1500, 8500000).status, "unchanged");
 console.log("Persistent counter tests passed");
 
+
 failRead = false;
 const stateFile = "file:///mnt/data/tsc/appData/ecoflow_stream_preview_counter.json";
-delete files[stateFile];
+const slotB = "file:///mnt/data/tsc/appData/ecoflow_stream_preview_counter.b.json";
+const markerFile = "file:///mnt/data/tsc/appData/ecoflow_stream_publish.enabled";
+assert.equal(preview().publicationStatus, "disabled");
+const validA = files[stateFile], validB = files[slotB];
+assert.equal(ctx.ecoflowRecord(validB, false).sequence, 1);
+assert.equal(ctx.ecoflowRecord(validB, false).state.totalWh, 0);
+assert.throws(() => ctx.ecoflowRecord(validB.replace("tracking", "new"), false));
+// A damaged newest slot must fall back to the prior valid state and recover.
+files[slotB] = '{"journalVersion":1';
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().adjustedSolarWh, 0);
+assert.equal(preview().journalDegraded, true);
+assert.equal(ctx.ecoflowRecord(files[slotB], false).sequence, 1);
+// Missing/corrupt both slots: never silently initialise.
+delete files[stateFile]; delete files[slotB];
 ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
 assert.equal(preview().counterStatus, "error");
 assert.equal(files[stateFile], undefined);
+assert.equal(files[slotB], undefined);
 files[stateFile] = '{"version":1,"phase":"tracking"';
 ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
 assert.equal(preview().counterStatus, "error");
 assert.equal(files[stateFile], '{"version":1,"phase":"tracking"');
-console.log("Missing and corrupt state fail closed");
+files[stateFile] = validA; files[slotB] = validB;
+// Explicit opt-in; validated success only, no error callbacks.
+let submitted = [];
+ctx.parseReturnData = (...args) => submitted.push(args);
+files[markerFile] = "YES\n";
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().publicationStatus, "submitted");
+assert.equal(submitted.length, 1);
+assert.deepEqual(submitted[0], [1000,0,0,0,0,0,0,200,"succes"]);
+ctx.getSolarData("", "", "", "", "192.168.1.128", 1);
+assert.equal(preview().publicationStatus, "held");
+assert.equal(submitted.length, 1);
+ctx.inverterCount = 2;
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().publicationStatus, "held");
+assert.equal(submitted.length, 1);
+ctx.inverterCount = 1;
+failRead = true;
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().result, "error");
+assert.equal(submitted.length, 1);
+failRead = false;
+delete files[markerFile];
+ctx.getSolarData("", "", "", "", "192.168.1.128", 0);
+assert.equal(preview().publicationStatus, "disabled");
+assert.equal(submitted.length, 1);
+console.log("Journal recovery, corruption, and opt-in publication tests passed");
+
+let ledgerState = {version:1, phase:"tracking", rawWh: 5000, totalWh: 500, groupId:70000,
+    deviceCount:5, resetCount:0, updatedMs:Date.now(), pending:null};
+let ledger = {sequence:9, state:ledgerState, day:ctx.ecoflowDay(new Date()), dayStartWh:450, previousDayWh:120};
+let roundTrip = ctx.ecoflowRecord(ctx.ecoflowEncodeRecord(ledger), false);
+assert.equal(roundTrip.dayStartWh, 450);
+assert.equal(roundTrip.previousDayWh, 120);
+files[markerFile] = "YES";
+ctx.dtime = 3;
+let report = {result:"ok", complete:true, counterStatus:"advanced", adjustedSolarWh:500,
+    todayWh:50, pvPowerW:25, journalDegraded:false};
+ctx.ecoflowMaybePublish(report, ledger, 499);
+assert.equal(submitted[submitted.length-1][2],120);
+ctx.dtime = 1200;
+ctx.ecoflowMaybePublish({...report}, ledger, 500);
+assert.equal(submitted[submitted.length-1][2],50);
+console.log("Daily callback window tests passed");
