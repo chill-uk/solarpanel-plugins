@@ -91,3 +91,40 @@ attempt to call the history callback.
   proposing the production catalogue entry and an upstream PR.
 
 The preview does not perform those production counter operations yet.
+
+
+## Recoverable journal and gated publication (0.3.0)
+
+Upgrade from 0.2.x without deleting the existing state at
+/mnt/data/tsc/appData/ecoflow_stream_preview_counter.json. It becomes slot A;
+slot B is ecoflow_stream_preview_counter.b.json in the same directory.
+The next poll migrates the state automatically, retaining rawWh, totalWh,
+group identity and reset tracking. Both records have a sequence number and
+checksum after subsequent changed samples. The newest valid record is used;
+a write targets the other slot and is read back before it is accepted.
+A single interrupted write is recoverable; these are not fsync/rename-based
+atomic writes and losing both slots requires operator recovery.
+
+The daily journal starts at migration (rather than guessing when historical
+preview energy was generated). The cumulative total is preserved. Therefore
+the first day's daily metric may exclude energy accumulated before migration.
+After midnight each new local-day baseline is recorded, assigning any
+inter-poll generation to the new day. Solar Panel's existing midnight callback
+receives the previous day journal total when available.
+
+Publishing is OFF unless the operator creates
+/mnt/data/tsc/appData/ecoflow_stream_publish.enabled containing YES.
+Do not enable it until journal migration, live reading, native metric baseline
+and installed application's integration have been validated. Publishing
+uses the existing successful parseReturnData callback only, with watts,
+adjusted cumulative Wh and journal daily Wh. No error callbacks are sent.
+Invalid/partial samples, ambiguous resets, degraded journal, a higher
+application total, multiple inverter configuration or date mismatch hold
+publication. The preview reports publicationStatus and journalSequence.
+Removing the marker stops future calls; it does not undo historical data.
+
+Node tests cover migration, checksum rejection, recovery, fail-closed missing
+state, opt-in and disabled/error/held callback paths, and simulated midnight
+callback semantics. Live Qt runtime migration and publishing are still pending;
+native hourly/daily history behavior after missed polling windows must be
+verified. Keep the existing energy backup and do not submit upstream yet.
